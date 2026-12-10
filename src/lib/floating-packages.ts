@@ -58,7 +58,11 @@ export type FloatingImportRow = {
   carrier_3pl: string | null; to_number: string | null; product: string | null; collaborator: string | null;
   quantity: number | null; shift: string | null; extra: { function: string | null; mapping: string | null; hub_shift: { version: number; original: string | null } }; raw: Record<string, Json>;
 };
-export function prepareFloatingFile(parsed: ParsedFile) {
+export type FloatingFieldKey = (typeof FLOATING_COLUMNS)[number][0];
+/** File header → system field; "" means IGNORAR. */
+export type FloatingColumnMapping = Record<string, FloatingFieldKey | "">;
+const FLOATING_ALIASES: Partial<Record<FloatingFieldKey, string[]>> = { aging: ["con"] };
+export function readFloatingSheet(parsed: ParsedFile) {
   if (parsed.format !== "xlsx") throw new Error("Pacotes Flutuantes utiliza Excel (.xlsx), com a aba Perdidos.");
   const sheets = parsed.sheets.filter((sheet) => normalizeHeader(sheet.name) === "perdidos");
   if (sheets.length !== 1) throw new Error(`Aba Perdidos ${sheets.length ? "ambígua" : "não encontrada"}. Abas detectadas: ${parsed.sheets.map((s) => s.name).join(", ")}. A base atual foi preservada.`);
@@ -66,13 +70,37 @@ export function prepareFloatingFile(parsed: ParsedFile) {
   if (!sheet) throw new Error("Aba Perdidos não encontrada.");
   const headerIndex = sheet.rows.findIndex((row) => row.some((cell) => typeof cell === "string" && normalizeHeader(cell) === "br"));
   if (headerIndex < 0) throw new Error("A coluna BR é obrigatória. A base atual foi preservada.");
-  const table = buildTable(sheet.rows, headerIndex);
+  return { sheetName: sheet.name, headerIndex, table: buildTable(sheet.rows, headerIndex) };
+}
+/** Exact names first, then aliases ("con" → Aging); a field is never auto-assigned twice. */
+export function suggestFloatingMapping(headers: string[]): FloatingColumnMapping {
+  const mapping: FloatingColumnMapping = Object.fromEntries(headers.map((h) => [h, ""]));
+  const used = new Set<string>();
+  const pass = (names: (key: FloatingFieldKey) => string[]) => {
+    for (const header of headers) {
+      if (mapping[header]) continue;
+      const normalized = normalizeHeader(header.replace(/ \(\d+\)$/, ""));
+      const hit = FLOATING_COLUMNS.find(([key]) => !used.has(key) && names(key).some((n) => normalizeHeader(n) === normalized));
+      if (hit) { mapping[header] = hit[0]; used.add(hit[0]); }
+    }
+  };
+  pass((key) => [FLOATING_COLUMNS.find(([k]) => k === key)?.[1] ?? ""]);
+  pass((key) => FLOATING_ALIASES[key] ?? []);
+  return mapping;
+}
+export function prepareFloatingFile(parsed: ParsedFile, columnMapping?: FloatingColumnMapping) {
+  const { sheetName, table } = readFloatingSheet(parsed);
+  const mapping = columnMapping ?? suggestFloatingMapping(table.headers);
   const headers = new Map<string, string>();
   for (const header of table.headers) {
-    const normalized = normalizeHeader(header.replace(/ \(\d+\)$/, ""));
-    if (headers.has(normalized)) throw new Error(`Coluna repetida ou ambígua: ${header}. A base atual foi preservada.`);
-    headers.set(normalized, header);
+    const field = mapping[header];
+    if (!field) continue;
+    const name = FLOATING_COLUMNS.find(([key]) => key === field)?.[1];
+    if (!name) continue;
+    if (headers.has(normalizeHeader(name))) throw new Error(`Duas colunas associadas ao campo ${name}. Ajuste o mapeamento.`);
+    headers.set(normalizeHeader(name), header);
   }
+  if (!headers.has("br")) throw new Error("A coluna BR é obrigatória. Associe uma coluna ao campo BR no mapeamento.");
   const cell = (values: Record<string, unknown>, name: string) => values[headers.get(normalizeHeader(name)) ?? ""];
   const rows: FloatingImportRow[] = [];
   const seen = new Map<string, string>();
@@ -104,7 +132,7 @@ export function prepareFloatingFile(parsed: ParsedFile) {
     seen.set(brKey(br), signature); rows.push(next);
   }
   if (!rows.length) throw new Error("A aba Perdidos está vazia. A base atual foi preservada.");
-  return { rows, sheetName: sheet.name, headers: table.headers, duplicates, invalidDates, invalidValues, missing: FLOATING_COLUMNS.map(([, name]) => name).filter((name) => !headers.has(normalizeHeader(name))) };
+  return { rows, sheetName, headers: table.headers, duplicates, invalidDates, invalidValues, missing: FLOATING_COLUMNS.map(([, name]) => name).filter((name) => !headers.has(normalizeHeader(name))) };
 }
 export function floatingDiff(previous: { order_id: string | null }[], next: { order_id: string }[]) {
   const before = new Set(previous.flatMap((r) => r.order_id ? [brKey(r.order_id)] : []));
